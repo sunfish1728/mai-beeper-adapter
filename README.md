@@ -41,7 +41,7 @@ Token 等同於操作你 Beeper 聊天的鑰匙，請不要貼到公開場合。
 3. 將整個 `Mai-Beeper-Adapter` 資料夾放進去。
 4. 回到 MaiBot WebUI 的「插件管理」，找到 **Mai Beeper Adapter**。
 
-安裝後不需要另外執行 `pip install`。
+若用手動複製方式更新，還要執行一次安裝包內的 `install.cmd`，讓安裝器自動補齊相容的網路套件；原本的插件設定不會被改掉。
 
 也可以在 MaiBot 的 `plugins` 資料夾使用 Git 安裝：
 
@@ -51,7 +51,21 @@ git clone https://github.com/sunfish1728/mai-beeper-adapter.git mai-beeper-adapt
 
 ### 方法三：ZIP
 
-將發布的 `Mai-Beeper-Adapter-0.4.3.zip` 解壓縮，再把裡面的同名資料夾放進 MaiBot 的 `plugins` 目錄。
+將發布的 `Mai-Beeper-Adapter-0.4.7.zip` 解壓縮，雙擊裡面的 `install.cmd`。
+
+### MaiBot 1.3.0 相容更新
+
+0.4.7 已放寬插件的 MaiBot 相容範圍到 1.3.x，並把 `aiohttp`、`yarl` 的版本要求正式寫入插件清單。使用 WebUI 或安裝器更新時，MaiBot 會自動檢查並補齊相容套件。插件自己的聊天室名稱與配對文字仍照原本方式使用；MaiBot 1.3 新增的內建適配器黑白名單則是額外的一層控制，預設放行，不需要重新配對。
+
+### Beeper 更新後出現 URL 錯誤
+
+0.4.6 修正 `URL object has no attribute host_port_subcomponent`。這是 MaiBot 使用的 `aiohttp` 與 `yarl` 網路套件版本沒有一起更新造成的；新版安裝器會自動補成相容組合。安裝後請完整關閉並重新開啟 MaiBot OneKey。
+
+### 從舊版更新私聊修正
+
+0.4.5 修正 MaiBot 1.2 建立私聊回覆時遺失聊天室 ID，導致「目標聊天不在 Beeper 白名單中」的問題。更新並重新啟動後，請在原本已配對的私聊傳送一則新訊息，插件就會自動記住對方使用者與聊天室的對應；不必重新填入 ID，也不必重新配對。
+
+對應會在重啟後保留，從白名單刪除聊天室時也會一併刪除。如果同一個使用者對應多個已配對私聊，插件會拒絕猜測目標，避免發錯聊天室。此更新不包含影片抽幀功能，也不增加安裝依賴。
 
 ## 第一次設定
 
@@ -107,7 +121,7 @@ http://127.0.0.1:23373
 
 ## 資料保存
 
-插件只在 MaiBot 的專屬資料目錄保存「聊天室名稱 → Beeper ID」的配對結果與同步游標，用來避免重複或漏訊；不會另外複製完整聊天記錄。從白名單刪除名稱時，對應的 ID 與游標也會刪除。Access Token 由 MaiBot 的插件設定管理。
+插件只在 MaiBot 的專屬資料目錄保存「聊天室名稱 → Beeper ID」的配對結果、同步游標，以及私聊的聊天室／使用者 ID 對應；不會另外複製完整聊天記錄。從白名單刪除名稱時，對應的 ID、游標與私聊對應也會刪除。Access Token 由 MaiBot 的插件設定管理。
 
 ## 參考文檔
 

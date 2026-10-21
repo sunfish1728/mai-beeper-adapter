@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ast
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -448,3 +450,153 @@ async def test_inbound_audio_is_routed_as_voice_segment(tmp_path: Path) -> None:
     assert raw_message[0]["data"]["mime_type"] == "audio/ogg"
     assert raw_message[0]["data"]["is_voice_note"] is True
     assert raw_message[0]["binary_data_base64"] == "T2dnUy1hdWRpbw=="
+
+
+async def receive_private(plugin: MaiBeeperAdapterPlugin, chat_id: str = "chat-1", sender: str = "sender-1") -> None:
+    plugin._chat_cache[chat_id] = {"id": chat_id, "title": "測試聊天", "type": "single"}
+    await plugin._route_inbound(
+        {"id": f"incoming-{chat_id}", "chatID": chat_id, "senderID": sender, "text": "你好"}
+    )
+
+
+def private_reply(sender: str = "sender-1", **additional: str) -> dict[str, Any]:
+    # MaiBot 1.2 rebuilds reply metadata from the session, dropping beeper_chat_id.
+    return {
+        "message_info": {"additional_config": {"platform_io_target_user_id": sender, **additional}},
+        "raw_message": [{"type": "text", "data": "你好"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_private_reply_resolves_sender_to_paired_chat(tmp_path: Path) -> None:
+    plugin, _ = configured_plugin(tmp_path)
+    client = FakeClient()
+    plugin._client = cast(Any, client)
+    plugin._ready = True
+    await receive_private(plugin)
+    result = await plugin.handle_beeper_gateway(message=private_reply())
+    assert result["success"] is True, result
+    assert client.sends[0]["chat_id"] == "chat-1"
+
+
+@pytest.mark.asyncio
+async def test_private_reply_mapping_survives_reload(tmp_path: Path) -> None:
+    plugin, _ = configured_plugin(tmp_path)
+    await receive_private(plugin)
+    restored, _ = configured_plugin(tmp_path)
+    restored._load_state()
+    client = FakeClient()
+    restored._client = cast(Any, client)
+    restored._ready = True
+    result = await restored.handle_beeper_gateway(message=private_reply())
+    assert result["success"] is True, result
+    assert client.sends[0]["chat_id"] == "chat-1"
+
+
+@pytest.mark.asyncio
+async def test_deleted_private_mapping_is_not_reused_when_name_is_added_back(tmp_path: Path) -> None:
+    plugin, _ = configured_plugin(tmp_path)
+    await receive_private(plugin)
+    plugin._revoke_chat_names({"測試聊天"})
+    plugin._paired_chats = {"測試聊天": "chat-1"}
+    client = FakeClient()
+    plugin._client = cast(Any, client)
+    plugin._ready = True
+    result = await plugin.handle_beeper_gateway(message=private_reply())
+    assert result["success"] is False
+    assert client.sends == []
+
+
+@pytest.mark.asyncio
+async def test_explicit_removed_chat_does_not_fall_back_to_private_mapping(tmp_path: Path) -> None:
+    plugin, _ = configured_plugin(tmp_path)
+    await receive_private(plugin)
+    client = FakeClient()
+    plugin._client = cast(Any, client)
+    plugin._ready = True
+    result = await plugin.handle_beeper_gateway(message=private_reply(beeper_chat_id="removed-chat"))
+    assert result["success"] is False
+    assert client.sends == []
+
+
+@pytest.mark.asyncio
+async def test_group_sender_does_not_create_private_reply_mapping(tmp_path: Path) -> None:
+    plugin, _ = configured_plugin(tmp_path)
+    plugin._chat_cache["chat-1"] = {"id": "chat-1", "type": "group"}
+    await plugin._route_inbound({"id": "group-message", "chatID": "chat-1", "senderID": "sender-1", "text": "hi"})
+    client = FakeClient()
+    plugin._client = cast(Any, client)
+    plugin._ready = True
+    result = await plugin.handle_beeper_gateway(message=private_reply())
+    assert result["success"] is False
+    assert client.sends == []
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_private_sender_is_not_sent_to_arbitrary_chat(tmp_path: Path) -> None:
+    plugin, _ = configured_plugin(tmp_path)
+    config = plugin.get_plugin_config_data()
+    config["beeper"]["chat_names"] = ["測試聊天", "另一個私聊"]
+    plugin.set_plugin_config(config)
+    plugin._paired_chats["另一個私聊"] = "chat-2"
+    await receive_private(plugin, "chat-1")
+    await receive_private(plugin, "chat-2")
+    client = FakeClient()
+    plugin._client = cast(Any, client)
+    plugin._ready = True
+    result = await plugin.handle_beeper_gateway(message=private_reply())
+    assert result["success"] is False
+    assert "多個" in result["error"]
+    assert client.sends == []
+
+
+@pytest.mark.asyncio
+async def test_private_mapping_is_pruned_on_config_reload(tmp_path: Path) -> None:
+    plugin, _ = configured_plugin(tmp_path)
+    await receive_private(plugin)
+    restored, _ = configured_plugin(tmp_path)
+    config = restored.get_plugin_config_data()
+    config["beeper"]["chat_names"] = []
+    restored.set_plugin_config(config)
+    restored._load_state()
+    assert restored._private_chat_users == {}
+    assert restored._paired_chats == {}
+
+
+@pytest.mark.asyncio
+async def test_private_reply_through_installed_host_metadata(tmp_path: Path) -> None:
+    host_root = os.environ.get("MAIBOT_HOST_ROOT")
+    if not host_root:
+        pytest.skip("Set MAIBOT_HOST_ROOT to replay the installed MaiBot send boundary")
+    namespace: dict[str, Any] = {}
+    # Execute the actual Host helpers without importing Host startup/database side effects.
+    for relative, name in (
+        ("src/platform_io/route_key_factory.py", "RouteKeyFactory"),
+        ("src/services/send_service.py", "_inherit_platform_io_route_metadata"),
+    ):
+        path = Path(host_root) / relative
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        node = next(item for item in tree.body if getattr(item, "name", None) == name)
+        future = ast.parse("from __future__ import annotations").body[0]
+        exec(compile(ast.Module(body=[future, node], type_ignores=[]), str(path), "exec"), namespace)
+    plugin, gateway = configured_plugin(tmp_path)
+    await receive_private(plugin)
+    incoming = gateway.messages[-1]["message"]
+    stream = SimpleNamespace(
+        user_id=incoming["message_info"]["user_info"]["user_id"],
+        group_id=None,
+        context=SimpleNamespace(message=SimpleNamespace(
+            message_info=SimpleNamespace(additional_config=incoming["message_info"]["additional_config"])
+        )),
+    )
+    outgoing = private_reply()
+    outgoing["message_info"]["additional_config"] = namespace["_inherit_platform_io_route_metadata"](stream)
+    client = FakeClient()
+    plugin._client = cast(Any, client)
+    plugin._ready = True
+    result = await plugin.handle_beeper_gateway(
+        message=outgoing,
+        route={"platform": "beeper", "account_id": "beeper-desktop", "scope": "beeper-desktop"},
+    )
+    assert result["success"] is True, result
+    assert client.sends[0]["chat_id"] == "chat-1"

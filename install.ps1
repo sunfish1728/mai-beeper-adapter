@@ -137,9 +137,15 @@ try {
 
     $requirementsPath = Join-Path $sourceDir "requirements.txt"
     if (Test-Path -LiteralPath $requirementsPath -PathType Leaf) {
-        $pythonPath = Join-Path $instance.FullName "python-env\python.exe"
-        if (-not (Test-Path -LiteralPath $pythonPath -PathType Leaf)) {
-            throw "插件需要額外套件，但找不到此 MaiBot OneKey 的 Python：$pythonPath"
+        $pythonCandidates = @(
+            (Join-Path $instance.FullName "python-env\python.exe"),
+            (Join-Path $instance.FullName "python-env\Scripts\python.exe")
+        )
+        $pythonPath = $pythonCandidates |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+        if (-not $pythonPath) {
+            throw "插件需要額外套件，但找不到此 MaiBot OneKey 的 Python。"
         }
         & $pythonPath -m pip install --disable-pip-version-check -r $requirementsPath
         if ($LASTEXITCODE -ne 0) {

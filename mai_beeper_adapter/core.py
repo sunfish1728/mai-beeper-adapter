@@ -33,6 +33,7 @@ class MaiBeeperAdapterPlugin(MaiBotPlugin):
         self._ready = False
         self._chat_cache: dict[str, dict[str, Any]] = {}
         self._paired_chats: dict[str, str] = {}
+        self._private_chat_users: dict[str, str] = {}
         self._pairing_seen_preview_ids: set[str] = set()
         self._pairing_baseline_ready = False
         self._cursors: dict[str, str] = {}
@@ -74,7 +75,7 @@ class MaiBeeperAdapterPlugin(MaiBotPlugin):
             return {"success": False, "error": "Beeper Desktop 尚未連線"}
 
         try:
-            chat_id = self._outbound_chat_id(message, route or {})
+            chat_id = self._resolve_outbound_chat_id(message, route or {})
             if not chat_id:
                 raise BeeperAPIError("找不到這則回覆所屬的 Beeper 聊天")
             if chat_id not in self._allowed_chat_ids():
@@ -140,6 +141,7 @@ class MaiBeeperAdapterPlugin(MaiBotPlugin):
         for chat_id in chat_ids:
             self._cursors.pop(chat_id, None)
             self._chat_cache.pop(chat_id, None)
+            self._private_chat_users.pop(chat_id, None)
 
     async def _restart(self) -> None:
         await self._stop()
@@ -427,10 +429,12 @@ class MaiBeeperAdapterPlugin(MaiBotPlugin):
             return
         chat_id = str(message.get("chatID") or "").strip()
         chat = self._chat_cache.get(chat_id)
+        chat_verified = chat is not None
         if chat is None and self._client is not None:
             try:
                 chat = await self._client.get_chat(chat_id)
                 self._chat_cache[chat_id] = chat
+                chat_verified = True
             except BeeperAPIError:
                 chat = {"id": chat_id, "title": chat_id, "type": "single"}
 
@@ -471,6 +475,15 @@ class MaiBeeperAdapterPlugin(MaiBotPlugin):
             voice_segments,
             voice_failures,
         )
+        # Media loading may yield while the user removes a chat from the allowlist.
+        if chat_id not in self._allowed_chat_ids():
+            return
+        if chat_verified and str((chat or {}).get("type") or "").strip().lower() == "single":
+            sender_id = str(message.get("senderID") or "").strip()
+            if sender_id and sender_id != "unknown" and self._private_chat_users.get(chat_id) != sender_id:
+                # Save before routing: the Host may begin replying as soon as it receives the message.
+                self._private_chat_users[chat_id] = sender_id
+                self._save_state()
         external_id = f"{chat_id}:{message.get('id')}"
         accepted = await self.ctx.gateway.route_message(
             gateway_name=GATEWAY_NAME,
@@ -680,7 +693,9 @@ class MaiBeeperAdapterPlugin(MaiBotPlugin):
         return path.read_bytes(), mimetypes.guess_type(path.name)[0] or "application/octet-stream"
 
     @staticmethod
-    def _outbound_chat_id(message: Mapping[str, Any], route: Mapping[str, Any]) -> str:
+    def _outbound_chat_id(
+        message: Mapping[str, Any], route: Mapping[str, Any], *, include_user_id: bool = True
+    ) -> str:
         message_info = message.get("message_info")
         if not isinstance(message_info, Mapping):
             message_info = {}
@@ -697,9 +712,26 @@ class MaiBeeperAdapterPlugin(MaiBotPlugin):
             route.get("target_chat_id"),
             group.get("group_id"),
             additional.get("platform_io_target_group_id"),
-            additional.get("platform_io_target_user_id"),
+            additional.get("platform_io_target_user_id") if include_user_id else None,
         )
         return next((str(value).strip() for value in candidates if str(value or "").strip()), "")
+
+    def _resolve_outbound_chat_id(self, message: Mapping[str, Any], route: Mapping[str, Any]) -> str:
+        explicit_chat_id = self._outbound_chat_id(message, route, include_user_id=False)
+        if explicit_chat_id:
+            # Never redirect an explicit (possibly revoked) chat to a different private conversation.
+            return explicit_chat_id
+        target_user_id = self._outbound_chat_id(message, route)
+        allowed = self._allowed_chat_ids()
+        if not target_user_id or target_user_id in allowed:
+            return target_user_id
+        matches = [
+            chat_id for chat_id, user_id in self._private_chat_users.items()
+            if user_id == target_user_id and chat_id in allowed
+        ]
+        if len(matches) > 1:
+            raise BeeperAPIError("此使用者對應多個已配對私聊，無法確認回覆目標")
+        return matches[0] if matches else target_user_id
 
     def _websocket_url(self, info: Mapping[str, Any]) -> str:
         endpoints = info.get("endpoints")
@@ -741,6 +773,7 @@ class MaiBeeperAdapterPlugin(MaiBotPlugin):
         self._cursors = {}
         self._initialized_chats = set()
         self._paired_chats = {}
+        self._private_chat_users = {}
         self._pairing_seen_preview_ids = set()
         self._pairing_baseline_ready = False
         path = self._state_path()
@@ -767,6 +800,13 @@ class MaiBeeperAdapterPlugin(MaiBotPlugin):
                     if configured_name and chat_id:
                         self._paired_chats[configured_name] = chat_id
             allowed_chat_ids = self._allowed_chat_ids()
+            private_chat_users = payload.get("private_chat_users", {})
+            if isinstance(private_chat_users, dict):
+                self._private_chat_users = {
+                    chat_id: user_id.strip()
+                    for chat_id, user_id in private_chat_users.items()
+                    if chat_id in allowed_chat_ids and isinstance(user_id, str) and user_id.strip()
+                }
             self._cursors = {
                 chat_id: cursor for chat_id, cursor in self._cursors.items() if chat_id in allowed_chat_ids
             }
@@ -783,6 +823,7 @@ class MaiBeeperAdapterPlugin(MaiBotPlugin):
             "cursors": self._cursors,
             "initialized_chats": sorted(self._initialized_chats),
             "paired_chats": self._paired_chats,
+            "private_chat_users": self._private_chat_users,
         }
         temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(path)
